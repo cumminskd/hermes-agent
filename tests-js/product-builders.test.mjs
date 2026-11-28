@@ -8,6 +8,7 @@ import { afterEach, expect, test } from 'vitest'
 import { buildTui } from '../scripts/build/tui.mjs'
 import { buildWeb } from '../scripts/build/web.mjs'
 import { productOutput, publishDirectory, withProduct } from '../scripts/build/frontend-common.mjs'
+import { canonicalPath } from './filesystem-path.mjs'
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const require = createRequire(import.meta.url)
@@ -56,13 +57,13 @@ test('product outputs exclude the source tree except supported generated destina
   }
   for (const name of ['hermes_cli/web_dist', 'apps/desktop/dist', 'apps/desktop/build/native-deps', 'apps/desktop/build/products/tui', 'apps/desktop/build/products/web', '.build/web', '.build/termux/tui']) {
     const out = path.join(source, name)
-    expect(productOutput(source, out, inputs).out).toBe(out)
+    expect(canonicalPath(productOutput(source, out, inputs).out)).toBe(canonicalPath(out))
     expect(existsSync(out)).toBe(false)
     await withProduct(out, product => put(product, 'built.txt', 'product'))
-    expect(productOutput(source, out, inputs).out).toBe(out)
+    expect(canonicalPath(productOutput(source, out, inputs).out)).toBe(canonicalPath(out))
   }
   const adjacent = path.join(base, 'web-product')
-  expect(productOutput(source, adjacent, inputs).out).toBe(adjacent)
+  expect(canonicalPath(productOutput(source, adjacent, inputs).out)).toBe(canonicalPath(adjacent))
   // Ownership never exempts a directory from source/input protection.
   const sourceDir = path.join(source, 'pm')
   await withProduct(sourceDir, product => put(product, 'keep.txt', 'source'))
@@ -102,7 +103,7 @@ test('publication replaces only builder-owned directories and rechecks ownership
 
   const out = path.join(base, 'product')
   await withProduct(out, product => put(product, 'old.txt', 'old product'))
-  expect(productOutput(source, out, []).out).toBe(out)
+  expect(canonicalPath(productOutput(source, out, []).out)).toBe(canonicalPath(out))
   await withProduct(out, product => put(product, 'new.txt', 'new product'))
   expect(existsSync(path.join(out, 'old.txt'))).toBe(false)
   await expect(withProduct(out, () => { throw new Error('compile failed') })).rejects.toThrow('compile failed')
