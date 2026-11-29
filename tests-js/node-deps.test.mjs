@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, expect, test } from 'vitest'
 import { npmCommand } from '../scripts/build/node-deps.mjs'
+import { canonicalPath } from './filesystem-path.mjs'
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const roots = []
@@ -46,7 +47,7 @@ test.each(['npm', 'npm-fixture'])('prepared npm discovers lib/%s without npm_exe
   delete env.npm_execpath
   const [selectedNode, cli] = npmCommand({ env })
   expect(selectedNode).toBe(node)
-  expect(cli).toBe(join(root, 'lib', directory, 'bin/npm-cli.js'))
+  expect(canonicalPath(cli)).toBe(canonicalPath(join(root, 'lib', directory, 'bin/npm-cli.js')))
   const version = execFileSync(selectedNode, [cli, '--version'], { cwd: tmpdir(), env, encoding: 'utf8' }).trim()
   expect(version).toMatch(/^\d+\.\d+\.\d+/)
 })

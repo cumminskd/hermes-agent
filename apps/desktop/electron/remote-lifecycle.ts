@@ -30,6 +30,7 @@ import crypto from 'node:crypto'
 import { READY_IN_MERGED_OUTPUT_RE } from './backend-ready'
 import { parseRemoteProfileListing } from './connection-registry'
 import { backendProfileArg } from './profile-id-guard'
+import { REMOTE_PROCESS_ARGV_PY } from './remote-process-argv'
 import { REMOTE_MARKER_GATE_PY } from './remote-update-marker-programs'
 import { assertBootstrapNotSuperseded, withRemoteTimeout } from './ssh-connection'
 
@@ -663,7 +664,8 @@ async function pidIsOurDashboard(
   }
 
   const script =
-    'import os,shlex,subprocess,sys\n' +
+    'import os,sys\n' +
+    REMOTE_PROCESS_ARGV_PY +
     `pid=${Number(pid)}\n` +
     `expected=os.path.expanduser(${shq(hermesPath)})\n` +
     // The installer-facing launcher is intentionally preserved for invocation
@@ -678,15 +680,9 @@ async function pidIsOurDashboard(
     `expected_profile=${shq(profile)}\n` +
     `nonce=${shq(spawnNonce)}\n` +
     'try:\n' +
-    ' raw=open(f"/proc/{pid}/cmdline","rb").read()\n' +
-    ' args=[x.decode("utf-8","surrogateescape") for x in raw.split(b"\\0") if x]\n' +
-    'except OSError:\n' +
-    ' try:\n' +
-    '  line=subprocess.check_output(["ps","-ww","-o","command=","-p",str(pid)],text=True).strip()\n' +
-    ' except subprocess.CalledProcessError:\n' +
-    '  # pid already gone — a dead process is FOREIGN, not a transport error\n' +
-    '  print("FOREIGN");sys.exit(0)\n' +
-    ' args=shlex.split(line)\n' +
+    ' args=process_argv(pid)\n' +
+    'except (OSError,ValueError):\n' +
+    ' print("FOREIGN");sys.exit(0)\n' +
     'ok=False\n' +
     'try:\n' +
     // A profile literally named "serve" puts the value token before the
@@ -869,7 +865,8 @@ function buildOwnedTerminationCommand(lock, ownershipId) {
   const expectedToken = spawnTokenPath(ownershipId, lock.spawnNonce)
 
   const script = `
-import os,select,shlex,signal,subprocess,sys,time
+import os,select,signal,subprocess,sys,time
+${REMOTE_PROCESS_ARGV_PY}
 pid=${pid}
 expected_creation=${py(lock.creationTime)}
 expected_path=os.path.expanduser(${py(lock.hermesPath)})
@@ -894,23 +891,15 @@ def creation():
 
 def argv():
  try:
-  raw=open(f"/proc/{pid}/cmdline","rb").read()
-  return [part.decode("utf-8","surrogateescape") for part in raw.split(b"\\0") if part]
- except OSError:
-  try:return shlex.split(subprocess.check_output(["ps","-ww","-o","command=","-p",str(pid)],text=True).strip())
-  except (OSError,subprocess.CalledProcessError,ValueError):return []
+  return process_argv(pid)
+ except (OSError,ValueError):return []
 
 def identity_before_signal():
- # Darwin's lstart has one-second resolution. Read the start time and the
- # complete argv in one ps call immediately before signalling; the random
- # ownership nonce is the discriminator for a same-second PID reuse. A
- # same-second reuse with a forged/repeated nonce remains a residual limitation.
+ # Darwin still refuses signalling below: neither lstart nor KERN_PROCARGS2
+ # can atomically bind a signal to the process we verified.
  if sys.platform=="darwin":
   try:
-   line=subprocess.check_output(["ps","-ww","-p",str(pid),"-o","lstart=","-o","command="],text=True).strip()
-   prefix=expected_creation.removeprefix("darwin:")
-   if not prefix or not line.startswith(prefix):return "",[]
-   return "darwin:"+prefix,shlex.split(line[len(prefix):].strip())
+   return creation(),process_argv(pid)
   except (OSError,subprocess.CalledProcessError,ValueError):return "",[]
  return creation(),argv()
 
