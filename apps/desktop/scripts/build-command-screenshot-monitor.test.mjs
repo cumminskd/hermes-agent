@@ -12,11 +12,26 @@ const { buildCommandScreenshotMonitor } = await import('./build-command-screensh
 
 afterEach(() => {
   vi.mocked(execFileSync).mockReset()
+  vi.unstubAllEnvs()
 })
 
 // The helper shells out to xcrun; pin the argv contract (not the toolchain),
 // so a non-macOS CI host still proves what the macOS build will run.
 describe('buildCommandScreenshotMonitor argv', () => {
+  it.each(['/Developer/SDKs/MacOSX.sdk', null])('does not pass an inherited stale SDKROOT to xcrun (sysroot=%s)', sysroot => {
+    vi.stubEnv('SDKROOT', '/missing/MacOSX99.sdk')
+    const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'csm-sdk-'))
+    vi.mocked(execFileSync).mockImplementation((_cmd, argv, options) => {
+      expect(options.env.SDKROOT).toBe(sysroot || '')
+      fs.writeFileSync(argv.at(-1), 'staged')
+    })
+    try {
+      buildCommandScreenshotMonitor({ distDir, platform: 'darwin', sysroot })
+    } finally {
+      fs.rmSync(distDir, { recursive: true, force: true })
+    }
+  })
+
   it('uses the paired sysroot or delegates SDK selection to xcrun', () => {
     for (const sysroot of ['/Developer/SDKs/MacOSX.sdk', null]) {
       const distDir = fs.mkdtempSync(path.join(os.tmpdir(), 'csm-argv-'))
