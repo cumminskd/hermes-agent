@@ -10,6 +10,7 @@ in ``kanban_watchers_common``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import time
 from pathlib import Path
@@ -280,6 +281,7 @@ class GatewayKanbanWatchersMixin:
         last_warn_at = 0
         results: Optional[list] = None
         dispatcher = _KanbanDispatcher(_kb, settings)
+        continuity_task = asyncio.create_task(self._kanban_continuity_watcher(dispatcher))
 
         logger.info("kanban dispatcher: embedded in gateway (interval=%.1fs)", interval)
         while self._running:
@@ -290,10 +292,18 @@ class GatewayKanbanWatchersMixin:
                 pids = await _to_thread_process_service(_kbd.reap_worker_zombies)
                 if pids:
                     logger.info("kanban dispatcher: reaped %d zombie worker(s), pids=%s", len(pids), pids)
+            except asyncio.CancelledError:
+                logger.debug("kanban dispatcher: cancelled")
+                continuity_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await continuity_task
+                self._release_kanban_dispatcher_lock()
+                raise
             except Exception:
                 logger.exception("kanban dispatcher: zombie reaper failed")
 
             try:
+                from hermes_cli import kanban_db_dispatch as _kbd
                 # Emergency stop (`hermes pause`): no auto-decompose or
                 # dispatch while paused; running workers finish naturally.
                 if not _kanban_dispatch_allowed():
@@ -322,6 +332,9 @@ class GatewayKanbanWatchersMixin:
                     last_warn_at = now
             except asyncio.CancelledError:
                 logger.debug("kanban dispatcher: cancelled")
+                continuity_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await continuity_task
                 self._release_kanban_dispatcher_lock()
                 raise
             except Exception:
@@ -329,4 +342,24 @@ class GatewayKanbanWatchersMixin:
 
             await self._sleep_between_ticks(interval)
 
+        continuity_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await continuity_task
         self._release_kanban_dispatcher_lock()
+
+    async def _kanban_continuity_watcher(self, dispatcher: _KanbanDispatcher) -> None:
+        """Poll governed completion deadlines independently of worker dispatch.
+
+        The normal dispatcher may spend minutes in a slow spawn or board scan;
+        deadline enforcement must not inherit that latency. The persisted task
+        timestamps make this restart-safe, while this loop supplies the one
+        second poll phase needed to honor the 60-second contract.
+        """
+        while self._running:
+            try:
+                await _to_thread_process_service(dispatcher.continuity_tick)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("kanban continuity watcher failed")
+            await self._sleep_between_ticks(1.0)

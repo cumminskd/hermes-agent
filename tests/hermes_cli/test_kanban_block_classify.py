@@ -46,7 +46,8 @@ def test_typed_block_classifies_untyped_breaker_block(kanban_home, monkeypatch):
         parked = kb.get_task(conn, tid)
         assert (parked.status, parked.block_kind, parked.block_recurrences) == ("blocked", None, 0)
 
-        assert kb.block_task(conn, tid, reason="needs a human decision", kind="needs_input") is True
+        assert kb.block_task(conn, tid, reason="needs a human decision", kind="needs_input",
+                             block_owner="worker", block_next_check_at=1) is True
 
         after = kb.get_task(conn, tid)
         assert (after.status, after.block_kind, after.block_recurrences) == ("blocked", "needs_input", 1)
@@ -75,7 +76,8 @@ def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monk
 
         typed = kb.create_task(conn, title="typed once", assignee="worker")
         kb.claim_task(conn, typed)
-        assert kb.block_task(conn, typed, reason="decision", kind="needs_input") is True
+        assert kb.block_task(conn, typed, reason="decision", kind="needs_input",
+                             block_owner="worker", block_next_check_at=1) is True
         assert kb.block_task(conn, typed, reason="again", kind="capability") is False
         assert kb.get_task(conn, typed).block_kind == "needs_input"
 
@@ -83,7 +85,8 @@ def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monk
         kb.claim_task(conn, live)
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'blocked' WHERE id = ?", (live,))
-        assert kb.block_task(conn, live, reason="race", kind="needs_input") is False
+        assert kb.block_task(conn, live, reason="race", kind="needs_input",
+                             block_owner="worker", block_next_check_at=1) is False
         assert kb.block_task(conn, live, reason="no kind") is False
         assert kb.get_task(conn, live).block_kind is None
 
@@ -105,7 +108,8 @@ def test_blocking_a_running_task_terminates_its_worker(kanban_home, monkeypatch)
             return {"terminated": True, "termination_attempted": True, "sigkill": False}
 
         monkeypatch.setattr(kb, "_terminate_reclaimed_worker", fake_terminate)
-        assert kb.block_task(conn, tid, reason="stop now", kind="needs_input")
+        assert kb.block_task(conn, tid, reason="stop now", kind="needs_input",
+                             block_owner="worker", block_next_check_at=1)
         assert calls == [(4321, claimed.claim_lock, 99)]
         assert kb.get_task(conn, tid).status == "blocked"
         assert any(event.kind == "block_worker_termination" for event in kb.list_events(conn, tid))

@@ -315,7 +315,7 @@ def test_live_parent_scratch_survives_last_child_archived(
         child = kb.create_task(conn, title="probe")
         kb.link_tasks(conn, parent, child)
         if live_status == "blocked":
-            assert kb.block_task(conn, parent, reason="waiting")
+            assert kb.block_task(conn, parent, reason="waiting", kind="needs_input", block_owner="test", block_next_check_at=1)
         elif live_status == "review":
             assert kb.request_review(conn, parent, summary="please review", force=True)
         assert kb.archive_task(conn, child)

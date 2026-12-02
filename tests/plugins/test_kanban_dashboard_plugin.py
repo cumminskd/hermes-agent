@@ -588,6 +588,16 @@ def test_ws_events_applies_the_dashboard_host_origin_guard(kanban_home, monkeypa
 # Bulk actions
 # ---------------------------------------------------------------------------
 
+def test_block_requires_actionable_accountability_fields(client):
+    task = client.post("/api/plugins/kanban/tasks", json={"title": "needs owner"}).json()["task"]
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}",
+        json={"status": "blocked", "block_reason": "need a decision"},
+    )
+    assert response.status_code == 400
+    assert "block_owner" in response.json()["detail"]
+
+
 def test_bulk_status_ready(client):
     a = client.post("/api/plugins/kanban/tasks", json={"title": "a"}).json()["task"]
     b = client.post("/api/plugins/kanban/tasks", json={"title": "b"}).json()["task"]
@@ -596,7 +606,10 @@ def test_bulk_status_ready(client):
     for tid in (a["id"], b["id"], c2["id"]):
         client.patch(
             f"/api/plugins/kanban/tasks/{tid}",
-            json={"status": "blocked", "block_reason": "wait"},
+            json={
+                "status": "blocked", "block_reason": "wait", "block_owner": "operator",
+                "block_next_check_at": 1_700_000_000,
+            },
         )
 
     response = client.post(

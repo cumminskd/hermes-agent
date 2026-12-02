@@ -207,6 +207,8 @@ _SPECS = [
              help="local-only (default), OWNER/REPO for publication, or exact GitHub PR URL; required CI gates done."),
         _arg("--execution-contract", metavar="JSON",
              help="Bounded worker JSON: allowed_paths, allowed_commands, max_commands, max_concurrency=1, and stop_condition."),
+        _arg("--workflow-template-id", metavar="ID",
+             help="Existing workflow authority marker; enables Polaris continuity governance."),
         _arg("--goal", action="store_true", dest="goal_mode",
              help="Run the worker in a goal loop: after each turn a judge checks the "
                   "response against the card title/body and, if not done, the worker "
@@ -324,6 +326,8 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        _arg("--block-owner", help="Accountable human/profile owner for a human block"),
+        _arg("--next-check", type=int, help="Unix timestamp when the human block must be checked again"),
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,

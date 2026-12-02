@@ -236,7 +236,7 @@ _TICK_ACTIVITY_FIELDS = (
     "spawned", "reclaimed", "promoted", "reconciled_orphans", "reaped_terminal_workers", "crashed", "stale",
     "timed_out", "auto_blocked", "rate_limited", "auto_assigned_default",
     "respawn_guarded", "skipped_per_profile_capped", "skipped_unassigned",
-    "skipped_nonspawnable",
+    "skipped_nonspawnable", "continuity_faults",
 )
 
 
@@ -641,6 +641,8 @@ class Task:
     # VALID_BLOCK_KINDS or None (legacy); kept across unblock so a same-kind re-block reads as a loop.
     block_kind: Optional[str] = None
     block_recurrences: int = 0               # unblock-loop counter, see BLOCK_RECURRENCE_LIMIT
+    block_owner: Optional[str] = None
+    block_next_check_at: Optional[int] = None
     completion_contract: Optional[str] = None
     execution_contract: Optional[str] = None
 
@@ -669,7 +671,7 @@ _TASK_REQUIRED_COLUMNS = (
     "id", "title", "body", "assignee", "status", "priority", "created_by",
     "workspace_kind", "workspace_path", "claim_lock",
 )
-_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at")
+_TASK_EPOCH_COLUMNS = ("created_at", "started_at", "completed_at", "claim_expires", "last_heartbeat_at", "block_next_check_at")
 # Later-added columns read as NULL when absent from the row.
 _TASK_OPTIONAL_COLUMNS = (
     "branch_name", "project_id", "tenant", "result", "idempotency_key", "worker_pid",
@@ -678,8 +680,24 @@ _TASK_OPTIONAL_COLUMNS = (
 )
 # Text columns where "" is stored/read as "not set".
 _TASK_EMPTY_IS_NULL_COLUMNS = (
-    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind",
+    "model_override", "provider_override", "reasoning_effort", "goal_max_turns", "block_kind", "block_owner",
 )
+
+_POLARIS_WORKFLOW_TEMPLATE_RE = re.compile(
+    r"^polaris\.workflow-registry/v1/[a-z0-9][a-z0-9-]*@[0-9]+\.[0-9]+\.[0-9]+$"
+)
+
+
+def _validate_workflow_template_id(value: Optional[str]) -> Optional[str]:
+    """Accept only the canonical registry selection identifier."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not _POLARIS_WORKFLOW_TEMPLATE_RE.fullmatch(value.strip()):
+        raise ValueError(
+            "workflow_template_id must be a canonical Polaris registry selection "
+            "(polaris.workflow-registry/v1/<workflow-id>@<major>.<minor>.<patch>)"
+        )
+    return value.strip()
 
 
 @dataclass
@@ -880,6 +898,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
     block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Accountable owner and next review instant for human-blocked tasks.
+    block_owner          TEXT,
+    block_next_check_at  INTEGER,
     -- Machine-enforced worker scope/budget contract. JSON; NULL preserves
     -- legacy unrestricted task behaviour outside the review lane.
     execution_contract  TEXT
@@ -1177,6 +1198,7 @@ def create_task(
     creator_task_id: Optional[str] = None,
     completion_contract: Optional[str] = None,
     execution_contract=None,
+    workflow_template_id: Optional[str] = None,
 ) -> str:
     """Create a task (optionally under ``parents``); returns its id.
 
@@ -1199,6 +1221,7 @@ def create_task(
     completion_contract = validate_contract(completion_contract)
     from hermes_cli.kanban_execution_contract import serialise_execution_contract
     execution_contract = serialise_execution_contract(execution_contract)
+    workflow_template_id = _validate_workflow_template_id(workflow_template_id)
     model_override, provider_override = _validate_model_override(model_override, provider_override)
     reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     assignee = _canonical_assignee(assignee)
@@ -1278,8 +1301,9 @@ def create_task(
                         max_runtime_seconds,
                         skills, max_retries, model_override, provider_override,
                         reasoning_effort,
-                        goal_mode, goal_max_turns, session_id, completion_contract, execution_contract
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        goal_mode, goal_max_turns, session_id, completion_contract, execution_contract,
+                        workflow_template_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id, title.strip(), body, assignee, task_status, priority,
@@ -1289,6 +1313,7 @@ def create_task(
                         json.dumps(skills_list) if skills_list is not None else None,
                         _opt_int(max_retries), model_override, provider_override, reasoning_effort,
                         1 if goal_mode else 0, _opt_int(goal_max_turns), session_id, completion_contract, execution_contract,
+                        workflow_template_id,
                     ),
                 )
                 for pid in parents:
@@ -1861,13 +1886,14 @@ def _append_event(
     """Insert an event row inside the caller's txn; ``run_id`` groups it by attempt (NULL = task-scoped)."""
     conn.execute(
         "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) "
-        "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), int(time.time())),
+        "VALUES (?, ?, ?, ?, ?)", (task_id, run_id, kind, _json_or_null(payload), time.time()),
     )
 
 
 def _end_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None, status: Optional[str] = None,
+    ended_at: Optional[float] = None,
 ) -> Optional[int]:
     """Close the active run (``status`` defaults to ``outcome``) and clear
     ``current_run_id``; None when no run was active (never-claimed task).
@@ -1876,7 +1902,7 @@ def _end_run(
     row: they are the only evidence left of the OS process once the task row
     is wiped, and :func:`kanban_db_dispatch.reap_terminal_workers` needs them
     to end a worker that survived its own terminal transition."""
-    now = int(time.time())
+    now = time.time() if ended_at is None else float(ended_at)
     run_id = _current_run_id(conn, task_id)
     if run_id is None:
         return None
@@ -1950,7 +1976,7 @@ def _end_or_synthesize_run(
 def _synthesize_ended_run(
     conn: sqlite3.Connection, task_id: str, *, outcome: str, summary: Optional[str] = None,
     error: Optional[str] = None, metadata: Optional[dict] = None,
-    profile: Any = _UNSET,
+    profile: Any = _UNSET, ended_at: Optional[float] = None,
 ) -> int:
     """Zero-duration closed run for a terminal transition on a never-claimed
     task, so the handoff fields aren't silently dropped (``_end_run`` is a
@@ -1959,8 +1985,8 @@ def _synthesize_ended_run(
 
     ``profile`` overrides the profile read off the task row: transitions that
     reassign the task (e.g. review handoff) pass the acting profile captured
-    before the rewrite, so the run names the actor, not the new assignee."""
-    now = int(time.time())
+    before the rewrite, so the run names the actor, not the new assignee. """
+    now = time.time() if ended_at is None else float(ended_at)
     trow = conn.execute(
         "SELECT assignee, current_step_key FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -2674,8 +2700,7 @@ def complete_task(
     whitespace-only evidence raises :class:`EmptyCompletionError` after an
     auditable event. Approving a card out of ``review`` stays exempt.
     """
-    now = int(time.time())
-    # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
+    now = time.time()
     if not _parents_satisfied(conn, task_id):
         return False
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
@@ -2714,7 +2739,9 @@ def complete_task(
                        claim_expires= NULL,
                        worker_pid   = NULL,
                        block_kind   = NULL,
-                       block_recurrences = 0
+                       block_recurrences = 0,
+                       block_owner = NULL,
+                       block_next_check_at = NULL
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked', 'review')
                 """
@@ -2728,7 +2755,7 @@ def complete_task(
             _stage_completion_artifacts(conn, task_id, metadata, now)
         run_id = _end_run(
             conn, task_id, outcome="completed", status="done", summary=handoff_summary,
-            metadata=metadata,
+            metadata=metadata, ended_at=now,
         )
         # Never-claimed task: synthesize a run so the handoff fields survive.
         if run_id is None and (summary or metadata or result or prior_status == "review"):
@@ -2737,7 +2764,8 @@ def complete_task(
                 synth_summary = _REVIEW_APPROVED_NOTE
                 synth_metadata = {"source_status": "review", "approval": "manual"}
             run_id = _synthesize_ended_run(
-                conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
+                conn, task_id, outcome="completed", summary=synth_summary,
+                metadata=synth_metadata, ended_at=now,
             )
         event_summary = handoff_summary
         if prior_status == "review" and not event_summary:
@@ -2823,7 +2851,7 @@ def _gate_empty_completion(
 
 
 def _stage_completion_artifacts(
-    conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
+    conn: sqlite3.Connection, task_id: str, metadata: dict, now: float, *,
     uploaded_by: str = "kanban_complete",
 ) -> list[Path]:
     """Copy scratch artifacts to the attachments dir and record each as an
@@ -3136,9 +3164,24 @@ def edit_task(
     return True
 
 
+def _validate_block_accountability(
+    kind: Optional[str], block_owner: Optional[str], block_next_check_at: Optional[int],
+) -> tuple[Optional[str], Optional[int]]:
+    """Validate metadata required whenever a block needs human intervention."""
+    owner = block_owner.strip() if isinstance(block_owner, str) else block_owner
+    if kind == "dependency":
+        return owner or None, block_next_check_at
+    if not owner:
+        raise ValueError("block_owner is required for human-blocked tasks")
+    if isinstance(block_next_check_at, bool) or not isinstance(block_next_check_at, int) or block_next_check_at <= 0:
+        raise ValueError("block_next_check_at must be a positive Unix timestamp for human-blocked tasks")
+    return owner, block_next_check_at
+
+
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, expected_run_id: Optional[int] = None, signal_fn=None,
+    kind: Optional[str] = None, block_owner: Optional[str] = None,
+    block_next_check_at: Optional[int] = None, expected_run_id: Optional[int] = None, signal_fn=None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3160,7 +3203,7 @@ def block_task(
     was_running = False
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences, claim_lock, worker_pid, worker_started_at "
+            "SELECT status, assignee, block_kind, block_recurrences, claim_lock, worker_pid, worker_started_at "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if cur_row is None:
@@ -3175,16 +3218,20 @@ def block_task(
         if cur_row["status"] == "blocked":
             if kind is None or expected_run_id is not None or _row_get(cur_row, "block_kind") is not None:
                 return False
+            block_owner, block_next_check_at = _validate_block_accountability(
+                kind, block_owner, block_next_check_at,
+            )
             classified = conn.execute(
-                "UPDATE tasks SET block_kind = ?, block_recurrences = 1 "
+                "UPDATE tasks SET block_kind = ?, block_recurrences = 1, block_owner = ?, block_next_check_at = ? "
                 "WHERE id = ? AND status = 'blocked' AND block_kind IS NULL "
                 "AND current_run_id IS NULL",
-                (kind, task_id),
+                (kind, block_owner, block_next_check_at, task_id),
             ).rowcount
             if classified != 1:
                 return False
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
+                "block_owner": block_owner, "block_next_check_at": block_next_check_at,
             })
             return True
         was_running = cur_row["status"] == "running"
@@ -3208,6 +3255,23 @@ def block_task(
         if rekind_reason:
             payload["requested_kind"] = requested_kind
             payload["rekind_reason"] = rekind_reason
+            # This is a caller-level dependency request, not an explicit human
+            # block.  Preserve the supported dependency API by assigning the
+            # task's accountable assignee (or the orchestrator for an
+            # unassigned card) and a review instant before the re-kind is
+            # validated as a human block.
+            block_owner = block_owner or _row_get(cur_row, "assignee") or "orchestrator"
+            block_next_check_at = block_next_check_at or int(time.time())
+        block_owner, block_next_check_at = _validate_block_accountability(
+            kind, block_owner, block_next_check_at,
+        )
+        if kind != "dependency":
+            set_sql += ",\n                       block_owner = ?,\n                       block_next_check_at = ?"
+            params = (*params, block_owner, block_next_check_at)
+        else:
+            set_sql += ",\n                       block_owner = NULL,\n                       block_next_check_at = NULL"
+        payload["block_owner"] = block_owner
+        payload["block_next_check_at"] = block_next_check_at
         sql = f"""
                 UPDATE tasks
                    SET status        = '{new_status}',
@@ -3235,7 +3299,11 @@ def block_task(
         )
         with write_txn(conn):
             _append_event(conn, task_id, "block_worker_termination", termination, run_id=run_id)
-    _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
+    _fire_task_hook(
+        "kanban_task_blocked", blocked_task, task_id, run_id, reason=reason,
+        block_owner=blocked_task.block_owner if blocked_task else None,
+        block_next_check_at=blocked_task.block_next_check_at if blocked_task else None,
+    )
     return True
 
 

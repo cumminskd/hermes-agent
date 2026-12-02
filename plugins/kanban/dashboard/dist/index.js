@@ -844,11 +844,12 @@
     //   taskId  — required when count <= 1 (single-task PATCH endpoint)
     //           — ignored when count >  1 (bulk endpoint uses selectedIds)
     //   summary — completion summary string, or null/undefined to skip
-    const performMoveTask = useCallback(function (taskId, newStatus, count, summary) {
+    //   blockAccountability — owner/check timestamp for human blocks
+    const performMoveTask = useCallback(function (taskId, newStatus, count, summary, blockAccountability) {
       const patch = { status: newStatus };
-      const finalPatch = summary
-        ? Object.assign({}, patch, { result: summary, summary: summary })
-        : patch;
+      const finalPatch = Object.assign({}, patch,
+        summary ? { result: summary, summary: summary } : {},
+        newStatus === "blocked" ? blockAccountability : {});
       if (count > 1) {
         // Bulk path: optimistic UI prepends all moved tasks to dest column.
         setBoardData(function (b) {
@@ -916,6 +917,31 @@
       });
     }, [loadBoard, board, t, selectedIds]);
 
+    // The blocked transition is a human-accountable action. Collect the two
+    // required fields at the affordance so the API receives a valid payload;
+    // do not optimistically move the card when the operator cancels or enters
+    // an invalid timestamp.
+    const requestBlockAccountability = useCallback(function (count) {
+      const label = count > 1 ? `${count} tasks` : "this task";
+      const owner = window.prompt(`Accountable owner for ${label}:`, "");
+      if (owner === null) return Promise.resolve(null);
+      const cleanOwner = owner.trim();
+      if (!cleanOwner) {
+        window.alert("Block owner is required. No task was moved.");
+        return Promise.resolve(null);
+      }
+      const rawNextCheck = window.prompt(
+        "Next-check Unix timestamp (positive integer):", "",
+      );
+      if (rawNextCheck === null) return Promise.resolve(null);
+      const nextCheck = Number(rawNextCheck.trim());
+      if (!Number.isInteger(nextCheck) || nextCheck <= 0) {
+        window.alert("Next-check must be a positive Unix timestamp. No task was moved.");
+        return Promise.resolve(null);
+      }
+      return Promise.resolve({ block_owner: cleanOwner, block_next_check_at: nextCheck });
+    }, []);
+
     // Pre-dispatch dialog step for both moveTask and moveSelected. Drives
     // the new in-app ConfirmDialog instead of window.confirm. The flow:
     //   1. If newStatus is destructive (done/archived/blocked), open
@@ -967,16 +993,21 @@
         .then(function (r1) {
           if (!r1.confirmed) return null;
           if (newStatus !== "done") {
-            performMoveTask(taskId, newStatus, 1, null);
+            if (newStatus === "blocked") {
+              return requestBlockAccountability(1).then(function (accountability) {
+                if (accountability) performMoveTask(taskId, newStatus, 1, null, accountability);
+              });
+            }
+            performMoveTask(taskId, newStatus, 1, null, null);
             return null;
           }
           return requestCompletionSummary(1).then(function (r2) {
             if (!r2.confirmed) return null;
-            performMoveTask(taskId, newStatus, 1, r2.summary || null);
+            performMoveTask(taskId, newStatus, 1, r2.summary || null, null);
           });
         })
         .catch(function () { /* dialog cancelled */ });
-    }, [requestMoveConfirm, requestCompletionSummary, performMoveTask]);
+    }, [requestMoveConfirm, requestCompletionSummary, requestBlockAccountability, performMoveTask]);
 
     const clearSelected = useCallback(function () {
       setSelectedIds(new Set());
@@ -991,16 +1022,21 @@
         .then(function (r1) {
           if (!r1.confirmed) return null;
           if (newStatus !== "done") {
-            performMoveTask(taskId, newStatus, count, null);
+            if (newStatus === "blocked") {
+              return requestBlockAccountability(count).then(function (accountability) {
+                if (accountability) performMoveTask(taskId, newStatus, count, null, accountability);
+              });
+            }
+            performMoveTask(taskId, newStatus, count, null, null);
             return null;
           }
           return requestCompletionSummary(count).then(function (r2) {
             if (!r2.confirmed) return null;
-            performMoveTask(taskId, newStatus, count, r2.summary || null);
+            performMoveTask(taskId, newStatus, count, r2.summary || null, null);
           });
         })
         .catch(function () { /* dialog cancelled */ });
-    }, [selectedIds, requestMoveConfirm, requestCompletionSummary, performMoveTask]);
+    }, [selectedIds, requestMoveConfirm, requestCompletionSummary, requestBlockAccountability, performMoveTask]);
 
     const createTask = useCallback(function (body) {
       return SDK.fetchJSON(withBoard(`${API}/tasks`, board), {

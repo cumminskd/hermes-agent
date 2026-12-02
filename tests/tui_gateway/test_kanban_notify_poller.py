@@ -121,7 +121,7 @@ class TestCollectKanbanNotifications:
         pre_cursor = _sub_rows(tid)[0]["last_event_id"]
         conn = kbc.connect()
         try:
-            kb.block_task(conn, tid, reason="waiting on review")
+            kb.block_task(conn, tid, reason="waiting on review", kind="needs_input", block_owner="test", block_next_check_at=1)
         finally:
             conn.close()
 

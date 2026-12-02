@@ -1413,7 +1413,7 @@ def test_create_task_with_open_parent_emits_dependency_wait(kanban_home):
     unfinished parent must carry the same dependency_wait as a link-time gate."""
     with kbc.connect() as conn:
         parent = kb.create_task(conn, title="blocked parent")
-        kb.block_task(conn, parent, reason="waiting on files")
+        kb.block_task(conn, parent, reason="waiting on files", kind="needs_input", block_owner="test", block_next_check_at=1)
 
         child = kb.create_task(conn, title="support card", parents=(parent,))
 

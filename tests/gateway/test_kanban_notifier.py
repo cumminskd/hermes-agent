@@ -153,7 +153,7 @@ def test_active_named_profile_subscription_is_delivered(tmp_path, monkeypatch):
             chat_id="chat-1",
             notifier_profile="main",
         )
-        kb.block_task(conn, tid, reason=reason, kind="needs_input")
+        kb.block_task(conn, tid, reason=reason, kind="needs_input", block_owner="test", block_next_check_at=1)
     finally:
         conn.close()
 

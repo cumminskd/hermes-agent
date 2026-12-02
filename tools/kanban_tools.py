@@ -852,10 +852,20 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        ok = kb.block_task(
+            conn, tid, reason=reason, kind=kind,
+            block_owner=args.get("block_owner"),
+            block_next_check_at=args.get("block_next_check_at"),
+            expected_run_id=_worker_run_id(tid),
+        )
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
-        extra: dict = {"block_kind": landed_kind}
+        landed_task = kb.get_task(conn, tid)
+        extra: dict = {
+            "block_kind": landed_kind,
+            "block_owner": landed_task.block_owner if landed_task else None,
+            "block_next_check_at": landed_task.block_next_check_at if landed_task else None,
+        }
         if kind == "dependency" and landed_kind != kind:
             # block_task re-kinds a dependency wait that no open parent can satisfy.
             extra["requested_kind"] = kind
@@ -1164,6 +1174,7 @@ def _handle_create(args: dict, **kw) -> str:
             goal_mode=goal_mode, goal_max_turns=_opt_int(args.get("goal_max_turns")),
             completion_contract=args.get("completion_contract"),
             execution_contract=args.get("execution_contract"),
+            workflow_template_id=args.get("workflow_template_id"),
             initial_status=str(args.get("initial_status") or "running"),
             created_by=_persisted_identity(), session_id=session_id)
         landed = _fields(kb.get_task(conn, new_tid), _CREATED_FIELDS)

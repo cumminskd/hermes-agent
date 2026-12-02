@@ -55,7 +55,7 @@ def _task_in(client, src: str) -> str:
         elif src == "running":
             assert kb.claim_task(conn, tid) is not None
         elif src == "blocked":
-            assert kb.block_task(conn, tid, reason="x")
+            assert kb.block_task(conn, tid, reason="x", kind="needs_input", block_owner="test", block_next_check_at=1)
         elif src == "scheduled":
             assert kb.schedule_task(conn, tid, reason="x")
         elif src == "review":
@@ -77,6 +77,8 @@ def test_manual_moves_match_server(client, src):
         tid = _task_in(client, src)
         # ``done`` needs completion evidence; that is a verb gate, not a transition rule.
         body = {"status": dst, **({"summary": "s"} if dst == "done" else {})}
+        if dst == "blocked":
+            body.update({"block_reason": "human input needed", "block_owner": "operator", "block_next_check_at": 1})
         r = client.patch(f"/k/tasks/{tid}", json=body)
         with kbc.connect_closing() as conn:
             landed = kb.get_task(conn, tid).status
