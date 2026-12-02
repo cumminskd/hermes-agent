@@ -1516,13 +1516,17 @@ def _refuse_missing_local_workdir(workdir: str, env: Any) -> None:
 
 def _pre_exec_block(
     command: str, *, env: Any, env_type: str, cwd: str,
-    workdir: Optional[str], session_key: str,
+    workdir: Optional[str], session_key: str, background: bool,
 ) -> None:
     """Raise :class:`_Rejected` with the blocked-result JSON when the command must not run.
 
     Order matters: gateway lifecycle first (protects the running gateway),
     then the dangerous-workdir check, then the self-repo guard (local only).
     """
+    from hermes_cli.kanban_execution_contract import enforce_terminal_contract_from_env
+    contract_reason = enforce_terminal_contract_from_env(command, workdir=workdir or cwd, background=background)
+    if contract_reason:
+        raise _Rejected(_error_json(f"Task execution contract blocked command: {contract_reason}", status="blocked"))
     blocked = gateway_lifecycle_block(
         command=command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=session_key,
     )
@@ -1658,6 +1662,7 @@ def terminal_tool(
                 bounded_guard = run_bounded_sync(
                     lambda: _pre_exec_block(
                         command, env=env, env_type=env_type, cwd=cwd, workdir=workdir, session_key=cwd_key,
+                        background=background,
                     ),
                     guard_timeout,
                     label="terminal.pre-exec-guard",

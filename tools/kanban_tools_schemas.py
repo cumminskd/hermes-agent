@@ -496,6 +496,11 @@ KANBAN_CREATE_SCHEMA = _schema(
             "Declare at creation: local-only (default), OWNER/REPO for PR publication, or an exact GitHub PR URL. "
             "PR tasks cannot complete until repository-required exact-head CI passes. On publication pass metadata.published_pr."
         )),
+        "execution_contract": _prop("object", (
+            "Machine-enforced worker limits. Requires allowed_paths, allowed_commands, max_commands, "
+            "max_concurrency (currently 1), and stop_condition. Review cards default to read-only; "
+            "include a command explicitly to permit it."
+        )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "
                 "continuation turns the worker may take before the task "

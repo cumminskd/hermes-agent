@@ -745,6 +745,11 @@ def execute_code(
     if not code or not code.strip():
         return tool_error("No code provided. execute_code requires a non-empty 'code' "
                           "parameter containing Python source. To run shell commands, use terminal(command=...) instead.")
+    # A bounded Kanban worker must opt in to arbitrary Python explicitly.  Without
+    # this, execute_code would bypass the terminal contract entirely.
+    from hermes_cli.kanban_execution_contract import enforce_code_execution_contract_from_env
+    if (_contract_reason := enforce_code_execution_contract_from_env()) is not None:
+        return tool_error(f"Task execution contract blocked execute_code: {_contract_reason}")
     # Gated on PID-file ownership, not the inherited env marker.
     # Hard-block gateway-lifecycle commands, mirroring the terminal_tool guard (#68289): without this,
     # execute_code is a straight bypass — the terminal() path refuses `launchctl bootout ai.hermes.gateway`,

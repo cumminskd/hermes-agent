@@ -252,7 +252,7 @@ def get_managed_update_command() -> Optional[str]:
 # "apt" is the Termux APT distribution identifier, not a generic Debian/Ubuntu signal; another
 # APT distribution needs its own method. "home-manager" is listed because the managed marker can
 # return it and a stamp must name every method this function returns.
-_SUPPORTED_INSTALL_METHODS = frozenset({"apt", "docker", "nix", "nixos", "home-manager", "git", "unknown"})
+_SUPPORTED_INSTALL_METHODS = frozenset({"apt", "docker", "nix", "nixos", "home-manager", "git", "local-staged", "unknown"})
 
 
 def _install_method_stamp(path: Path) -> Optional[str]:
@@ -264,7 +264,7 @@ def _install_method_stamp(path: Path) -> Optional[str]:
 
 
 def detect_install_method(project_root: Optional[Path] = None) -> str:
-    """Detect how Hermes was installed: apt/docker/nix/nixos/home-manager/git/unknown.
+    """Detect how Hermes was installed: apt/docker/nix/nixos/home-manager/git/local-staged/unknown.
     Order: code-scoped ``<install tree>/.install_method`` stamp (authoritative) -> legacy
     ``$HERMES_HOME/.install_method`` -> managed marker -> /nix/store path -> .git dir -> unknown.
     The stamp lives next to the code because HERMES_HOME is shared data: a container and a host
@@ -285,6 +285,10 @@ def detect_install_method(project_root: Optional[Path] = None) -> str:
     method = _install_method_stamp(root / ".install_method")
     if method:
         return method
+
+    from hermes_cli.staged_runtime import staged_runtime_version
+    if staged_runtime_version(root) is not None:
+        return "local-staged"
 
     method = _install_method_stamp(get_hermes_home() / ".install_method")
     if method and not (method == "docker" and not _running_in_container()):

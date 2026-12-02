@@ -52,6 +52,13 @@ def check_runtime(project_root: Path) -> str | None:
     """One passive startup verdict; callers only choose stderr or logging."""
     import pm
     from hermes_cli.steward import read_install_stamp, sealed_steward
+    from hermes_cli.staged_runtime import staged_runtime_health
+
+    staged = staged_runtime_health(Path(project_root))
+    if staged is not None:
+        if staged.healthy:
+            return None
+        return f"local staged runtime v{staged.version} incomplete ({'; '.join(staged.problems)})"
 
     if (Path(project_root) / ".git").exists() and read_install_stamp(project_root).get("updateMechanism") != "self":
         return None  # A developer's checkout does not owe managed products.

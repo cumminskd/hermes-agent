@@ -102,6 +102,17 @@ def _ctx_header(lines: list[str], task: Task) -> None:
             lines.append(f"Terminal timeout: {effective_terminal_timeout}s")
     if task.branch_name:
         lines.append(f"Branch:   {task.branch_name}")
+    if task.execution_contract:
+        try:
+            contract = json.loads(task.execution_contract)
+            lines.append("Execution contract: machine-enforced")
+            lines.append(f"  Allowed commands: {', '.join(contract['allowed_commands'])}")
+            lines.append(f"  Command budget: {contract['max_commands']}")
+            lines.append(f"  Stop condition: {contract['stop_condition']}")
+            if contract.get("read_only"):
+                lines.append("  Read-only: yes")
+        except (KeyError, TypeError, json.JSONDecodeError):
+            lines.append("Execution contract: invalid (commands will be refused)")
     lines.append("")
     if task.body and task.body.strip():
         lines.append("## Body")

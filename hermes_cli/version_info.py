@@ -6,7 +6,9 @@ Resolution order:
    the desktop app). The stamp is authoritative
    for packaged builds.
 2. Live git — for unstamped source/dev installs with a ``.git`` directory.
-3. Unknown — no stamp and no git. The provenance is unknown.
+3. Validated local compatibility stage — a deliberately named local runtime
+   with no Git metadata or build stamp.
+4. Unknown — no recognised identity. The provenance is unknown.
 """
 
 from __future__ import annotations
@@ -302,7 +304,7 @@ def _stamp_or_none() -> VersionInfo | None:
 
 
 def get_version_info() -> VersionInfo:
-    """Return cached provenance from install stamp, git, or unknown."""
+    """Return cached provenance from install stamp, git, stage, or unknown."""
     global _cached_version_info
     if _cached_version_info is not None:
         return _cached_version_info
@@ -316,7 +318,16 @@ def get_version_info() -> VersionInfo:
         if repo_dir is not None:
             info = _git_version_info(repo_dir)
 
-    # 3. Unknown — no stamp, no git
+    # 3. A local compatibility stage has deliberate local provenance even
+    # without a checkout or a build-time artifact stamp.
+    if info is None:
+        from hermes_cli.staged_runtime import staged_runtime_health
+
+        staged = staged_runtime_health(Path(project_root_str()))
+        if staged is not None:
+            info = VersionInfo(staged.version, staged.version, 0, staged.source_revision, None, "local")
+
+    # 4. Unknown — no recognised identity
     if info is None:
         info = VersionInfo("unknown", "unknown", None, None, None, "unknown")
 

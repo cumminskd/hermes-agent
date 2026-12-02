@@ -86,3 +86,26 @@ def test_typed_block_still_refuses_typed_or_live_blocked_cards(kanban_home, monk
         assert kb.block_task(conn, live, reason="race", kind="needs_input") is False
         assert kb.block_task(conn, live, reason="no kind") is False
         assert kb.get_task(conn, live).block_kind is None
+
+
+def test_blocking_a_running_task_terminates_its_worker(kanban_home, monkeypatch):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="stop a live worker", assignee="worker")
+        claimed = kb.claim_task(conn, tid)
+        assert claimed is not None
+        with kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET worker_pid = ?, worker_started_at = ? WHERE id = ?",
+                (4321, 99, tid),
+            )
+        calls = []
+
+        def fake_terminate(pid, claim_lock, *, signal_fn=None, started_at=None):
+            calls.append((pid, claim_lock, started_at))
+            return {"terminated": True, "termination_attempted": True, "sigkill": False}
+
+        monkeypatch.setattr(kb, "_terminate_reclaimed_worker", fake_terminate)
+        assert kb.block_task(conn, tid, reason="stop now", kind="needs_input")
+        assert calls == [(4321, claimed.claim_lock, 99)]
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert any(event.kind == "block_worker_termination" for event in kb.list_events(conn, tid))
