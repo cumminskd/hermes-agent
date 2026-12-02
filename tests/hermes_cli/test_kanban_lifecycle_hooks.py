@@ -103,7 +103,10 @@ def test_block_hook_runs_after_commit_with_write_lock_free(
         kb.link_tasks(conn, parent_id=kb.create_task(conn, title="parent"), child_id=tid)
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
-        assert kb.block_task(conn, tid, reason="waiting", kind=kind)
+        assert kb.block_task(
+            conn, tid, reason="waiting", kind=kind,
+            **({"block_owner": "worker", "block_next_check_at": 1} if kind == "needs_input" else {}),
+        )
     finally:
         conn.close()
     assert seen == [(status, event, "free")]

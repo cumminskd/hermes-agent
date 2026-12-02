@@ -153,6 +153,8 @@ class DispatchResult:
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
     quota_blocked: Optional[str] = None
     """Board-wide quota gate that prevented all new worker launches this tick."""
+    continuity_faults: list[str] = field(default_factory=list)
+    """Governed terminal tasks that missed the continuity deadline this tick."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -751,6 +753,190 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
 # A running task with no heartbeat for this long is inactive regardless of
 # ``dispatch_stale_timeout_seconds`` (spec: ">4h started + no commits in 1h").
 _STALE_HEARTBEAT_GAP_SECONDS = 3600
+
+# Polaris's continuity contract is deliberately enforced by the existing
+# dispatcher cadence, not a second scheduler. A missed deadline is therefore
+# persisted on the first available tick at or after the deadline (including
+# after a restart), with that tick's detection lag recorded separately.
+CONTINUITY_TIMEOUT_SECONDS = 60
+
+
+def _continuity_is_explicitly_idle(metadata: Any) -> bool:
+    """Honor a workflow's explicit no-follow-up terminal declaration."""
+    if not isinstance(metadata, dict):
+        return False
+    if metadata.get("no_follow_up") is True:
+        return True
+    return metadata.get("continuity") in {"idle", "none", "no_follow_up"}
+
+
+_CONTINUITY_RELEASE_EVENTS = (
+    "created", "claimed", "completed", "review_requested", "changes_requested",
+    "blocked", "unblocked", "promoted", "dependency_wait",
+)
+_CONTINUITY_RELEASE_STATUSES = frozenset({"ready", "running", "review", "done", "archived"})
+
+
+def _continuity_completion_run(conn: sqlite3.Connection, task_id: str, completed_at: float):
+    """Return the durable run that owns this particular completion episode."""
+    return conn.execute(
+        "SELECT id, metadata FROM task_runs "
+        "WHERE task_id = ? AND outcome = 'completed' AND ended_at = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (task_id, completed_at),
+    ).fetchone()
+
+
+def _continuity_has_outcome(
+    conn: sqlite3.Connection, task_id: str, completed_at: float, *, deadline: float | None = None,
+) -> bool:
+    """Return whether a permitted outcome was released in this completion episode.
+
+    A link alone is not evidence: the child must be in a released status and have
+    a release event at or after this episode. This keeps old links and old child
+    statuses from satisfying a later completion while allowing an already-linked
+    child that genuinely became active in the current episode.
+    """
+    child_rows = conn.execute(
+        "SELECT c.id, c.status, c.block_owner, c.block_next_check_at "
+        "FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ?",
+        (task_id,),
+    ).fetchall()
+    for child in child_rows:
+        current_status = child["status"]
+        accountable_block = (
+            current_status == "blocked"
+            and child["block_owner"] is not None
+            and child["block_next_check_at"] is not None
+        )
+        if current_status not in _CONTINUITY_RELEASE_STATUSES and not accountable_block:
+            continue
+        released = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? AND created_at >= ? "
+            + ("AND created_at <= ? " if deadline is not None else "")
+            + "AND kind IN (%s) LIMIT 1" % ",".join("?" * len(_CONTINUITY_RELEASE_EVENTS)),
+            ((child["id"], completed_at, deadline, *_CONTINUITY_RELEASE_EVENTS)
+             if deadline is not None else (child["id"], completed_at, *_CONTINUITY_RELEASE_EVENTS)),
+        ).fetchone()
+        if released is not None:
+            return True
+    rows = conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ? AND created_at >= ? "
+        + ("AND created_at <= ? " if deadline is not None else "")
+        + "ORDER BY id ASC",
+        ((task_id, completed_at, deadline) if deadline is not None else (task_id, completed_at)),
+    ).fetchall()
+    for event in rows:
+        payload = _kb._json_dict(event["payload"])
+        if event["kind"] == "review_requested":
+            if payload.get("reviewer") or payload.get("owner") or payload.get("assignee"):
+                return True
+        if event["kind"] in {"decision_requested", "approval_requested"}:
+            if payload.get("owner") or payload.get("assignee") or payload.get("reviewer"):
+                return True
+        if event["kind"] in {"needs_input", "blocked", "dependency_wait"}:
+            if payload.get("block_owner") and payload.get("block_next_check_at"):
+                return True
+    return False
+
+
+def _continuity_late_outcomes(
+    conn: sqlite3.Connection, task_id: str, deadline: float, detected_at: float,
+) -> list[dict[str, Any]]:
+    """Return authorized outcome events observed after the deadline."""
+    late: list[dict[str, Any]] = []
+    children = conn.execute(
+        "SELECT c.id, c.status, c.block_owner, c.block_next_check_at "
+        "FROM task_links l JOIN tasks c ON c.id = l.child_id WHERE l.parent_id = ?",
+        (task_id,),
+    ).fetchall()
+    for child in children:
+        accountable_block = (
+            child["status"] == "blocked"
+            and child["block_owner"] is not None
+            and child["block_next_check_at"] is not None
+        )
+        if child["status"] not in _CONTINUITY_RELEASE_STATUSES and not accountable_block:
+            continue
+        rows = conn.execute(
+            "SELECT id, kind, created_at FROM task_events WHERE task_id = ? "
+            "AND created_at > ? AND created_at <= ? AND kind IN (%s) ORDER BY id ASC"
+            % ",".join("?" * len(_CONTINUITY_RELEASE_EVENTS)),
+            (child["id"], deadline, detected_at, *_CONTINUITY_RELEASE_EVENTS),
+        ).fetchall()
+        late.extend({"event_id": int(row["id"]), "task_id": child["id"],
+                     "kind": row["kind"], "created_at": float(row["created_at"])} for row in rows)
+    return late
+
+
+def enforce_continuity(
+    conn: sqlite3.Connection, *, board: Optional[str] = None, now: Optional[float] = None,
+    timeout_seconds: int = CONTINUITY_TIMEOUT_SECONDS,
+) -> list[str]:
+    """Record one visible fault for overdue governed terminal work.
+
+    Governance is intentionally narrow: only the approved ``polaris`` board
+    and tasks carrying a workflow template are inspected. This preserves
+    ordinary Kanban terminal/idle semantics for unrelated boards and for
+    explicitly declared ``no_follow_up`` workflow steps. Existing dependency
+    links and terminal events are the authorization/outcome evidence; this
+    function never creates a successor or calls a model.
+
+    The dispatcher is normally 60 seconds, but ``timeout_seconds`` is injectable
+    for controlled-clock tests. ``now`` is an epoch timestamp so restart and
+    repeated-tick behavior are deterministic. There is no second waiting window.
+    """
+    if (board or "").strip().casefold() != "polaris":
+        return []
+    now = time.time() if now is None else float(now)
+    overdue = conn.execute(
+        "SELECT id, assignee, completed_at FROM tasks "
+        "WHERE status = 'done' AND workflow_template_id IS NOT NULL "
+        "AND completed_at IS NOT NULL AND completed_at <= ?",
+        (now - max(1, int(timeout_seconds)),),
+    ).fetchall()
+    faults: list[str] = []
+    for row in overdue:
+        task_id = row["id"]
+        completed_at = float(row["completed_at"])
+        completed_run = _continuity_completion_run(conn, task_id, completed_at)
+        metadata = _kb._json_dict(completed_run["metadata"]) if completed_run else {}
+        deadline = completed_at + max(1, int(timeout_seconds))
+        if _continuity_is_explicitly_idle(metadata) or _continuity_has_outcome(
+                conn, task_id, completed_at, deadline=deadline):
+            continue
+        detected_at = max(float(now), deadline)
+        late_outcomes = _continuity_late_outcomes(conn, task_id, deadline, detected_at)
+        owner = (row["assignee"] or "orchestrator").strip()
+        episode_run_id = int(completed_run["id"]) if completed_run else None
+        with _kb.write_txn(conn):
+            existing = conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'continuity_fault' "
+                "AND run_id IS ? LIMIT 1", (task_id, episode_run_id),
+            ).fetchone()
+            if existing is not None:
+                continue
+            _kb._append_event(
+                conn, task_id, "continuity_fault",
+                {
+                    "owner": owner,
+                    "deadline": deadline,
+                    "detected_at": detected_at,
+                    # The alert is actionable immediately when observed.  Keep
+                    # this durable checkpoint distinct from the single
+                    # completion+60s deadline; it is not a second wait or
+                    # an automatic follow-up scheduler.
+                    "next_check_at": detected_at,
+                    "delay_seconds": max(0.0, detected_at - deadline),
+                    "late_outcomes": late_outcomes,
+                    "completion_run_id": episode_run_id,
+                    "reason": "completed task has no successor, decision, or accountable block",
+                    "fault": "no_continuity_outcome",
+                },
+                run_id=episode_run_id,
+            )
+        faults.append(task_id)
+    return faults
 
 
 def detect_stale_running(
@@ -2229,6 +2415,7 @@ def _run_reclaim_phase(
     result.auto_blocked.extend(getattr(detect_crashed_workers, "_last_auto_blocked", []))
     result.rate_limited.extend(getattr(detect_crashed_workers, "_last_rate_limited", []))
     result.timed_out = enforce_max_runtime(conn)
+    result.continuity_faults = enforce_continuity(conn, board=board)
     result.promoted = _kb.recompute_ready(conn, failure_limit=failure_limit)
 
 

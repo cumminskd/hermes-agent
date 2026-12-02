@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shlex
+import time
 from pathlib import Path
 from typing import Any
 
@@ -148,7 +149,11 @@ def enforce_terminal_contract_from_env(command: str, *, workdir: str | None, bac
                         "command": command[:500], "workdir": workdir, "budget": contract["max_commands"],
                     }, run_id=expected_run_id)
         if reason is not None:
-            kb.block_task(conn, task_id, reason=f"execution contract breach: {reason}", kind="capability", expected_run_id=expected_run_id)
+            kb.block_task(
+                conn, task_id, reason=f"execution contract breach: {reason}", kind="capability",
+                block_owner=os.environ.get("HERMES_PROFILE") or "worker",
+                block_next_check_at=int(time.time()), expected_run_id=expected_run_id,
+            )
             return reason
     return None
 

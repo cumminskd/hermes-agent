@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 
 root = Path(sys.argv[1]).resolve()
 sys.path.insert(0, str(root))
@@ -50,7 +51,9 @@ with tempfile.TemporaryDirectory(prefix='hermes-pr-live-') as home:
                 run_id = owner.current_run_id
                 def reclaim():
                     with connect() as other:
-                        kb.block_task(other, tid, reason='Reassigned during acceptance')
+                        kb.block_task(
+                            other, tid, reason='Reassigned during acceptance', kind='needs_input',
+                            block_owner='acceptance-live', block_next_check_at=int(time.time()))
                         kb.unblock_task(other, tid)
                         state['replacement'] = kb.claim_task(other, tid).current_run_id
                 state.update(conclusion=outcome, race=reclaim)

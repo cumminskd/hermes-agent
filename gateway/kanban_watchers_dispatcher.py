@@ -216,6 +216,24 @@ class _KanbanDispatcher:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
         return [(slug, self.tick_once_for_board(slug)) for slug in self._board_slugs()]
 
+    def continuity_tick(self) -> None:
+        """Check Polaris deadlines without advancing unrelated dispatch cadence."""
+        from hermes_cli import kanban_db as _kb
+        for slug in self._board_slugs():
+            if slug != "polaris":
+                continue
+            conn = None
+            try:
+                with _kb.pin_first_board_resolution():
+                    conn = _kbc().connect(board=slug)
+                    _kbd().enforce_continuity(conn, board=slug)
+            except Exception:
+                logger.exception("kanban continuity check failed on board %s", slug)
+            finally:
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        conn.close()
+
     def ready_nonempty(self) -> bool:
         """Is there a ready+assigned+unclaimed task on ANY board the dispatcher would spawn for?
 

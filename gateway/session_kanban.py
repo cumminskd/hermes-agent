@@ -7,6 +7,7 @@ import threading
 import json
 from pathlib import Path
 import sqlite3
+import time
 
 from persistence.core.errors import AuthorityRefusal
 
@@ -446,7 +447,10 @@ def _run_task_turns(agent, frame, history, context):
             return kb.goal_run_status(conn, context['task_id'], context['run_id'])
     def block(reason):
         with connect_closing() as conn:
-            kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+            kb.block_task(
+                conn, context['task_id'], reason=reason, kind='needs_input',
+                block_owner=context['profile'], block_next_check_at=int(time.time()),
+                expected_run_id=context['run_id'])
     def turn(prompt):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),

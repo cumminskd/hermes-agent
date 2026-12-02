@@ -195,6 +195,8 @@ KANBAN_BLOCK_SCHEMA = _schema(
                 "The others surface to a human. Omit only if none apply."
             ),
         },
+        "block_owner": _prop("string", "Accountable human/profile owner; required for human blocks."),
+        "block_next_check_at": _prop("integer", "Positive Unix timestamp for the next human check; required for human blocks."),
     },
     ["reason"],
 )
@@ -500,6 +502,9 @@ KANBAN_CREATE_SCHEMA = _schema(
             "Machine-enforced worker limits. Requires allowed_paths, allowed_commands, max_commands, "
             "max_concurrency (currently 1), and stop_condition. Review cards default to read-only; "
             "include a command explicitly to permit it."
+        )),
+        "workflow_template_id": _prop("string", (
+            "Existing workflow authority marker. Tasks carrying it on the Polaris board are continuity-governed."
         )),
         "goal_max_turns": _prop("integer", (
                 "Turn budget for goal_mode workers. Caps how many "

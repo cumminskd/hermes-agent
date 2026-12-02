@@ -422,7 +422,9 @@ def test_complete_goal_mode_rejected_by_judge(monkeypatch, tmp_path):
 
 def test_block_happy_path(worker_env):
     from tools import kanban_tools as kt
-    out = kt._handle_block({"reason": "need clarification"})
+    out = kt._handle_block({
+        "reason": "need clarification", "block_owner": "operator", "block_next_check_at": 1,
+    })
     d = json.loads(out)
     assert d["ok"] is True
     from hermes_cli import kanban_db as kb
@@ -805,7 +807,7 @@ def test_unblock_happy_path(monkeypatch, worker_env):
     conn = kbc.connect()
     try:
         tid = kb.create_task(conn, title="blocked", assignee="worker")
-        kb.block_task(conn, tid, reason="waiting")
+        kb.block_task(conn, tid, reason="waiting", kind="needs_input", block_owner="worker", block_next_check_at=1)
     finally:
         conn.close()
 
@@ -1015,7 +1017,7 @@ def test_worker_unblock_rejects_foreign_task_id(worker_env):
     conn = kbc.connect()
     try:
         other = kb.create_task(conn, title="blocked sibling", assignee="peer")
-        kb.block_task(conn, other, reason="waiting")
+        kb.block_task(conn, other, reason="waiting", kind="needs_input", block_owner="worker", block_next_check_at=1)
     finally:
         conn.close()
 
