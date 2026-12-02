@@ -151,6 +151,8 @@ class DispatchResult:
     """Memory pressure that restricted this tick: ``"critical"`` (no new
     workers), ``"elevated"`` (at most one), ``None`` (no restriction).
     Reclaim/promotion bookkeeping still ran; deferred tasks stay queued."""
+    quota_blocked: Optional[str] = None
+    """Board-wide quota gate that prevented all new worker launches this tick."""
 
 
 def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
@@ -168,6 +170,8 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     for res in results:
         if res is None:
             continue
+        if res.quota_blocked:
+            counts[res.quota_blocked] = counts.get(res.quota_blocked, 0) + 1
         for _task_id, reason in res.respawn_guarded:
             counts[reason] = counts.get(reason, 0) + 1
         if res.rate_limited:
@@ -1035,6 +1039,29 @@ def _worker_final_output(task_id: str, board: Optional[str] = None) -> str:
         if ln and not ln.startswith(_log_noise_prefixes()):
             lines.append(ln)
     return " ".join(lines)[-400:]
+
+
+def _board_quota_guard(conn: sqlite3.Connection) -> Optional[str]:
+    """Fail closed after the board's latest known provider quota event.
+
+    Per-task reset handling prevents a failed card from relaunching. This
+    companion gate prevents another ready card from spending the same shared
+    subscription allowance while that reset is still pending.
+    """
+    row = conn.execute(
+        "SELECT outcome, metadata FROM task_runs WHERE ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT 1"
+    ).fetchone()
+    if row is None or row["outcome"] != "rate_limited":
+        return None
+    metadata = _kb._json_dict(row["metadata"])
+    if metadata.get("quota_exhausted") is not True:
+        return None
+    from hermes_cli.kanban_quota_cooldown import reset_epoch
+    reset = reset_epoch(metadata.get("quota_resets_at"))
+    if reset is None:
+        return "quota_reconciliation_required"
+    return "quota_cooldown" if int(time.time()) < reset else None
 
 
 @dataclass
@@ -1992,6 +2019,7 @@ def dispatch_once(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    managed_worker_cap: Optional[int] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -2015,6 +2043,7 @@ def dispatch_once(
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
             reconcile_orphans=reconcile_orphans,
+            managed_worker_cap=managed_worker_cap,
         )
 
     try:
@@ -2337,6 +2366,7 @@ def _dispatch_once_locked(
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
     reconcile_orphans: bool = True,
+    managed_worker_cap: Optional[int] = None,
 ) -> DispatchResult:
     """One dispatcher tick: reclaim stale/crashed running tasks, promote
     todo -> ready, then atomically claim each spawnable ready/review row and
@@ -2348,6 +2378,15 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    quota_guard = _board_quota_guard(conn)
+    if quota_guard is not None:
+        result.quota_blocked = quota_guard
+        return result
+    if managed_worker_cap is None and (board or "").strip().lower() == "polaris":
+        managed_worker_cap = 1
+    if managed_worker_cap is not None:
+        cap = max(1, int(managed_worker_cap))
+        max_in_progress = cap if max_in_progress is None else min(max_in_progress, cap)
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )

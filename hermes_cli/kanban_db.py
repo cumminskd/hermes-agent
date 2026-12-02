@@ -314,6 +314,10 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 # the FIRST occurrence instead of spending ``failure_limit`` identical spawns. 78 == BSD EX_CONFIG.
 KANBAN_TERMINAL_PROVIDER_EXIT_CODE = 78
 
+# Default attempt budget, kept on task_runs so explicit task values remain untouched.
+# Five minutes is deliberately short: longer work must be declared on the card.
+DEFAULT_TASK_RUNTIME_SECONDS = 5 * 60
+
 
 def _resolve_crash_grace_seconds() -> int:
     """``HERMES_KANBAN_CRASH_GRACE_SECONDS`` (0 = immediate, for tests) else default."""
@@ -2163,7 +2167,10 @@ def _claim_and_open_run(
         """,
         (
             task_id, trow["assignee"] if trow else None, trow["current_step_key"] if trow else None,
-            lock, expires, trow["max_runtime_seconds"] if trow else None, now,
+            lock, expires,
+            (trow["max_runtime_seconds"] if trow and trow["max_runtime_seconds"] is not None
+             else DEFAULT_TASK_RUNTIME_SECONDS),
+            now,
         ),
     )
     run_id = run_cur.lastrowid
