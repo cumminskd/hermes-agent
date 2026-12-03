@@ -51,7 +51,10 @@ jobs:
           NOUS_API_KEY: ""
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
+          FILES=()
+          while IFS= read -r file; do
+            FILES+=("$file")
+          done < <(python3 scripts/ci/catalog_test_files.py)
           echo "Catalog test files (${#FILES[@]}):"; printf '  %s\n' "${FILES[@]}"
           scripts/run_tests.sh "${FILES[@]}"
 

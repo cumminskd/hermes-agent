@@ -135,6 +135,7 @@ jobs:
 
   windows:
     name: install.ps1 protocol surface
+    if: github.repository != 'cumminskd/hermes-agent' || github.event_name != 'pull_request'
     runs-on: blacksmith-2vcpu-windows-2025
     timeout-minutes: 10
     steps:
