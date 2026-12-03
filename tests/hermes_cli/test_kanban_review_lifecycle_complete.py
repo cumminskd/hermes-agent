@@ -664,8 +664,8 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
     task_id = kb.create_task(conn, title="flaky feature", assignee="builder")
     with kb.write_txn(conn):
         conn.execute(
-            "UPDATE tasks SET consecutive_failures = 1 WHERE id = ?",
-            (task_id,),
+            "UPDATE tasks SET consecutive_failures = 1, last_failure_error = ? WHERE id = ?",
+            ("provider authentication failed", task_id),
         )
 
     implementation = kb.claim_task(conn, task_id, claimer="builder:1")
@@ -683,6 +683,9 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
         expected_run_id=review.current_run_id,
     ) == (True, "builder")
     assert _failures(conn, task_id) == 1  # request_changes preserved it
+    after_changes = kb.get_task(conn, task_id)
+    assert after_changes is not None
+    assert after_changes.last_failure_error is None
 
     retry = kb.claim_task(conn, task_id, claimer="builder:2")
     assert retry is not None
