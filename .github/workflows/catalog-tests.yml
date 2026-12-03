@@ -28,7 +28,7 @@ concurrency:
 jobs:
   catalog-tests:
     name: Catalog tests
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'cumminskd/hermes-agent' && github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 15
     steps:
       - name: Checkout code
@@ -51,7 +51,10 @@ jobs:
           NOUS_API_KEY: ""
         run: |
           set -euo pipefail
-          mapfile -t FILES < <(python3 scripts/ci/catalog_test_files.py)
+          FILES=()
+          while IFS= read -r file; do
+            FILES+=("$file")
+          done < <(python3 scripts/ci/catalog_test_files.py)
           echo "Catalog test files (${#FILES[@]}):"; printf '  %s\n' "${FILES[@]}"
           scripts/run_tests.sh "${FILES[@]}"
 
