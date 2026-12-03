@@ -73,9 +73,9 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
-    # The isolated fork runs its normal PR path on the standard macOS runner;
-    # trusted upstream and release paths keep the existing Blacksmith runner.
-    runs-on: ${{ github.repository == 'cumminskd/hermes-agent' && github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    # Fork PRs use the standard Linux runner. Native macOS checks are local
+    # smoke coverage for this Mac-only deployment, not a hosted CI gate.
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 3
     outputs:
       python: ${{ steps.gate-lanes.outputs.python }}
@@ -170,7 +170,7 @@ jobs:
   tests-os:
     name: OS-specific tests
     needs: detect
-    if: needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true'
+    if: (github.repository != 'cumminskd/hermes-agent' || github.event_name != 'pull_request') && (needs.detect.outputs.python == 'true' || needs.detect.outputs.desktop_updater == 'true' || needs.detect.outputs.e2e == 'true' || needs.detect.outputs.e2e_upgrade == 'true')
     uses: ./.github/workflows/tests-os.yml
     with:
       commit: ${{ inputs.commit }}
@@ -374,7 +374,7 @@ jobs:
     permissions:
       contents: read
       actions: read
-    runs-on: ${{ github.repository == 'cumminskd/hermes-agent' && github.event_name == 'pull_request' && 'macos-15' || 'blacksmith-2vcpu-ubuntu-2404' }}
+    runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
