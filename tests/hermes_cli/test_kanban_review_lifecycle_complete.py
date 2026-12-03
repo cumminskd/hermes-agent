@@ -70,6 +70,42 @@ def _claimed_review(
     return task_id, review
 
 
+def test_changes_requested_clears_stale_failure_but_not_current_auth_guard(conn, monkeypatch):
+    task_id, review = _claimed_review(conn, "Clear stale failure metadata")
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET consecutive_failures = ?, last_failure_error = ? WHERE id = ?",
+            (1, "provider rate limit exceeded (quota wall)", task_id),
+        )
+
+    reason = "Please revise the implementation."
+    assert kb.request_changes(
+        conn,
+        task_id,
+        reason=reason,
+        expected_run_id=review.current_run_id,
+    ) == (True, "builder")
+    task = kb.get_task(conn, task_id)
+    assert task is not None
+    assert task.last_failure_error is None
+    assert task.consecutive_failures == 1
+    changes = _event(kb.list_events(conn, task_id), "changes_requested")
+    assert changes.payload == {
+        "reason": reason,
+        "implementer": "builder",
+        "reviewer": "reviewer",
+        "status": "ready",
+    }
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+            ("current provider authentication failed", task_id),
+        )
+    assert kbd.check_respawn_guard(conn, task_id) == "blocker_auth"
+
+
 def test_same_card_review_supports_changes_and_approval_without_block_loop(conn):
     task_id = kb.create_task(conn, title="Implement guarded export", assignee="builder")
     implementation = kb.claim_task(conn, task_id, claimer="builder:1")
@@ -394,7 +430,7 @@ def test_dispatcher_sweeps_survive_iso_text_timestamps(conn, monkeypatch) -> Non
     a fresh ISO heartbeat spares a run, an old ISO start times out / goes stale,
     and the dead-worker backstop reclaims."""
     iso = _iso
-    monkeypatch.setattr(kbd, "_terminate_reclaimed_worker", lambda *a, **k: {"terminated": True})
+    monkeypatch.setattr(kbd, "_terminate_reclaimed_worker", lambda *a, **k: {"terminated": True, "sigkill": False})
     monkeypatch.setattr(kbd, "_kill_fn", lambda signal_fn: None)
 
     def running(title, *, start, heartbeat=None):
