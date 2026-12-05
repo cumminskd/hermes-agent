@@ -5,6 +5,27 @@ from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 
 
+def normalize_published_pr(metadata, *, summary=None, result=None):
+    """Return completion metadata with one unambiguous canonical PR URL, if any.
+
+    A declared ``published_pr`` is authoritative, including malformed values so
+    acceptance remains fail-closed. Prose is never searched: only a whole
+    summary/result value can supply the URL, and conflicting values are ignored.
+    """
+    if isinstance(metadata, dict) and "published_pr" in metadata:
+        return metadata
+    candidates = {
+        value.strip()
+        for value in (summary, result)
+        if isinstance(value, str) and _PR.fullmatch(value.strip())
+    }
+    if len(candidates) != 1:
+        return metadata
+    normalized = dict(metadata) if isinstance(metadata, dict) else {}
+    normalized["published_pr"] = candidates.pop()
+    return normalized
+
+
 def _snapshot(conn, task_id):
     row = conn.execute("SELECT current_run_id, status, completion_contract FROM tasks WHERE id=?", (task_id,)).fetchone()
     return tuple(row) if row else None

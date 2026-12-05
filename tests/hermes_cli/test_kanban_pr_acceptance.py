@@ -75,6 +75,39 @@ def github(tmp_path, monkeypatch):
         thread.join()
 
 
+@pytest.mark.platforms("posix")
+def test_canonical_pr_in_completion_handoff_is_persisted(github):
+    with connect() as conn:
+        for field in ("result", "summary"):
+            tid = kb.create_task(conn, title=f"publish via {field}", completion_contract="acme/repo")
+            handoff = {field: "https://github.com/acme/repo/pull/7"}
+            assert kb.complete_task(conn, tid, **handoff)
+            task = kb.get_task(conn, tid)
+            assert task.status == "done"
+            assert task.completion_contract == "https://github.com/acme/repo/pull/7"
+            run = kb.latest_run(conn, tid)
+            assert run.metadata["published_pr"] == "https://github.com/acme/repo/pull/7"
+
+
+@pytest.mark.platforms("posix")
+def test_pr_handoff_normalization_fails_closed_for_ambiguous_or_malformed_urls(github):
+    cases = (
+        ("published https://github.com/acme/repo/pull/7", "done", None),
+        (None, "http://github.com/acme/repo/pull/7", None),
+        (None, "done", {"published_pr": "https://github.com/acme/repo/pull/"}),
+        (
+            "https://github.com/acme/repo/pull/7",
+            "https://github.com/acme/repo/pull/8",
+            None,
+        ),
+    )
+    with connect() as conn:
+        for index, (summary, result, metadata) in enumerate(cases):
+            tid = kb.create_task(conn, title=f"invalid handoff {index}", completion_contract="acme/repo")
+            assert not kb.complete_task(conn, tid, summary=summary, result=result, metadata=metadata)
+            assert kb.get_task(conn, tid).status != "done"
+
+
 @pytest.mark.platforms("linux")
 def test_pr_completion_requires_current_required_evidence(github):
     with connect() as conn:
