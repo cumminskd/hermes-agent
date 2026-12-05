@@ -5,12 +5,33 @@ from hermes_cli.kanban_db_connect import write_txn
 from hermes_cli.kanban_pr_acceptance import _PR, collect_acceptance
 
 
+def normalize_published_pr(metadata, *, summary=None, result=None):
+    """Return completion metadata with one unambiguous canonical PR URL, if any.
+
+    A declared ``published_pr`` is authoritative, including malformed values so
+    acceptance remains fail-closed. Prose is never searched: only a whole
+    summary/result value can supply the URL, and conflicting values are ignored.
+    """
+    if isinstance(metadata, dict) and "published_pr" in metadata:
+        return metadata
+    candidates = {
+        value.strip()
+        for value in (summary, result)
+        if isinstance(value, str) and _PR.fullmatch(value.strip())
+    }
+    if len(candidates) != 1:
+        return metadata
+    normalized = dict(metadata) if isinstance(metadata, dict) else {}
+    normalized["published_pr"] = candidates.pop()
+    return normalized
+
+
 def _snapshot(conn, task_id):
     row = conn.execute("SELECT current_run_id, status, completion_contract FROM tasks WHERE id=?", (task_id,)).fetchone()
     return tuple(row) if row else None
 
 
-def prepare_acceptance(conn, task_id, expected_run_id, metadata):
+def prepare_acceptance(conn, task_id, expected_run_id, metadata, *, summary=None, result=None):
     snapshot = _snapshot(conn, task_id)
     if snapshot is None:
         return False
@@ -19,6 +40,7 @@ def prepare_acceptance(conn, task_id, expected_run_id, metadata):
         return None
     if status not in {"running", "ready", "blocked", "review"} or (expected_run_id is not None and run_id != expected_run_id):
         return False
+    metadata = normalize_published_pr(metadata, summary=summary, result=result)
     published_pr = metadata.get("published_pr") if isinstance(metadata, dict) else None
     match = _PR.fullmatch(published_pr) if isinstance(published_pr, str) else None
     # Publication binds once. Retrying cannot replace the task's PR with a green sibling.
