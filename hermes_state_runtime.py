@@ -372,6 +372,84 @@ def import_legacy_session_admissions(db, *, epoch: int, source_path, principal_i
         return db._execute_write(write)
 
 
+def _worker_recovery_key(admission_id):
+    return 'worker.recovery.' + _text(admission_id)
+
+
+def _recovery_metadata(*, owner, reason, next_check, terminal_escalation=False):
+    from gateway.session_worker_recovery import recovery_metadata
+    return recovery_metadata(owner=owner, reason=reason, next_check=next_check,
+                             terminal_escalation=terminal_escalation)
+
+
+def _linked_worker_execution(conn, admission):
+    """Resolve the reserved execution without treating an admission as a worker row."""
+    lineage = json.loads(admission['lineage_json'])
+    sessions = list(dict.fromkeys([admission['target_session_id'], *lineage]))
+    placeholders = ','.join('?' for _ in sessions)
+    rows = conn.execute(f"""SELECT * FROM worker_executions
+        WHERE session_id IN ({placeholders}) AND generation=? AND owner_epoch=?
+          AND status IN ('unknown', 'terminal')
+        ORDER BY execution_id""",
+        (*sessions, admission['generation'], admission['owner_epoch'])).fetchall()
+    if len(rows) > 1:
+        raise RuntimeStoreError('admission_conflict')
+    return rows[0] if rows else None
+
+
+def reconcile_unknown_worker(db, *, epoch: int, admission_id: str, owner='owner',
+                             next_check='operator review') -> dict:
+    """Reconcile an ambiguous managed execution using only committed receipts.
+
+    A committed ``execution.finish`` receipt proves the worker crossed its durable
+    completion boundary, so the admission may settle without re-execution. Any
+    other evidence remains paused and is recorded durably for an operator; absence
+    of a receipt is deliberately not treated as proof of no side effects.
+    """
+    metadata = _recovery_metadata(owner=owner, reason='no committed receipt', next_check=next_check)
+    def write(conn):
+        _epoch(conn, epoch)
+        admission = _admission(conn, admission_id)
+        if admission['status'] == 'terminal':
+            return _row(admission)
+        if admission['status'] != 'unknown':
+            raise RuntimeStoreError('stale_generation')
+        worker = _linked_worker_execution(conn, admission)
+        if worker is None:
+            raise RuntimeStoreError('unknown_execution')
+        finish = conn.execute("""SELECT result_json FROM worker_receipts
+            WHERE execution_id=? AND json_extract(result_json, '$.status')='terminal'
+            ORDER BY sequence DESC LIMIT 1""", (worker['execution_id'],)).fetchone()
+        if finish is None:
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                         (_worker_recovery_key(admission_id), _json(metadata)))
+            return {**(_row(admission) or {}), **metadata}
+        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?",
+                     (worker['execution_id'],))
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome='completed' WHERE admission_id=?",
+                     (admission_id,))
+        conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?',
+                     (admission['target_session_id'],))
+        return _row(_admission(conn, admission_id))
+    return db._execute_write(write)
+
+
+def escalate_unknown_worker(db, *, epoch: int, admission_id: str, owner: str,
+                            reason: str, next_check: str) -> dict:
+    """Persist terminal escalation metadata while retaining the unknown fence."""
+    metadata = _recovery_metadata(owner=owner, reason=reason, next_check=next_check,
+                                  terminal_escalation=True)
+    def write(conn):
+        _epoch(conn, epoch)
+        admission = _admission(conn, admission_id)
+        if admission['status'] != 'unknown':
+            raise RuntimeStoreError('stale_generation')
+        conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                     (_worker_recovery_key(admission_id), _json(metadata)))
+        return {**_row(admission), **metadata}
+    return db._execute_write(write)
+
+
 def resolve_unknown_session_input(db, *, epoch: int, admission_id: str, generation: int,
                                   _terminal_write=None) -> dict:
     """Explicit operator acknowledgement; resolves uncertainty, never requeues it.

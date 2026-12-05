@@ -49,6 +49,13 @@ def verify_worker_identity(process, hello):
     return pid, birth
 
 
+def admission_worker_execution_id(admission_id):
+    """Stable private identity known before a child reservation is attempted."""
+    if not isinstance(admission_id, str) or not admission_id:
+        raise RuntimeStoreError('invalid_params')
+    return 'admission-worker:' + admission_id
+
+
 def reserve_admission_worker(authority, *, admission_id, process, principal_id, hello):
     """Return a private bootstrap scope; never accept caller-selected kind/target.
 
@@ -72,7 +79,7 @@ def reserve_admission_worker(authority, *, admission_id, process, principal_id, 
             raise RuntimeStoreError('stale_generation')
         from hermes_state_local_lineage import local_physical_target
         sid = local_physical_target(conn, owner)
-        execution_id = 'admission-worker:' + admission_id
+        execution_id = admission_worker_execution_id(admission_id)
         if conn.execute('SELECT 1 FROM worker_executions WHERE execution_id=?', (execution_id,)).fetchone():
             raise RuntimeStoreError('admission_conflict')
         if conn.execute("SELECT 1 FROM worker_executions WHERE session_id=? AND status!='terminal'", (sid,)).fetchone():
@@ -110,7 +117,10 @@ def lose_admission_worker(authority, row, scope):
                               (scope['execution_id'],)).fetchone()
         if worker is None or worker['generation'] != scope['generation'] or worker['owner_epoch'] != scope['epoch']:
             raise RuntimeStoreError('stale_generation')
-        conn.execute("UPDATE worker_executions SET status='terminal' WHERE execution_id=?", (scope['execution_id'],))
+        # The reservation committed, so loss is ambiguous even when no receipt is
+        # visible. Preserve the execution identity and receipt lookup fence for
+        # reconciliation; only an explicit resolution may retire it.
+        conn.execute("UPDATE worker_executions SET status='unknown' WHERE execution_id=?", (scope['execution_id'],))
         conn.execute("UPDATE session_admissions SET status='unknown' WHERE admission_id=?", (row['admission_id'],))
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (current['target_session_id'],))
     authority.db._execute_write(write)
